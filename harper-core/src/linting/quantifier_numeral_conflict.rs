@@ -3,7 +3,7 @@ use crate::linting::expr_linter::Chunk;
 use crate::linting::{ExprLinter, LintKind, Suggestion};
 use crate::patterns::{NominalPhrase, WordSet};
 use crate::token_string_ext::TokenStringExt;
-use crate::{CharStringExt, Lint, Token};
+use crate::{CharStringExt, Lint, Token, TokenKind};
 
 pub struct QuantifierNumeralConflict {
     expr: All,
@@ -90,6 +90,22 @@ impl ExprLinter for QuantifierNumeralConflict {
                 {
                     return None;
                 }
+
+                // "both" names a set of exactly two, so a following numeral cannot be the count.
+                // In "both 1979 entries" the year labels the noun instead. Only "both" is treated
+                // this way: after a vague quantifier a four-digit numeral may well be the count,
+                // as in "several 1500 units".
+                //
+                // "both 1500 units" is genuinely ambiguous, and a numeral in the year range is
+                // read as a year there too, so that phrasing is no longer flagged. Narrowing the
+                // range only moves the boundary; telling the two apart needs more than the number.
+                if let [.., number_tok] = toks
+                    && is_year(number_tok, src)
+                    && let Some((_, following)) = ctx
+                    && NominalPhrase.run(1, following, src).is_some()
+                {
+                    return None;
+                }
             }
 
             _ => {} // Continue with the default case
@@ -107,6 +123,21 @@ impl ExprLinter for QuantifierNumeralConflict {
     fn description(&self) -> &'static str {
         "Detects quantifier-numeral conflicts."
     }
+}
+
+/// Whether the token is a four-digit numeral that can be read as a calendar year.
+fn is_year(token: &Token, src: &[char]) -> bool {
+    let TokenKind::Number(number) = token.kind else {
+        return false;
+    };
+
+    // Only a bare, plainly written four-digit numeral: "1979", not "1,979", "1979th" or "0x7BB".
+    number.suffix.is_none()
+        && number.radix == 10
+        && token.span.len() == 4
+        && token.get_ch(src).iter().all(char::is_ascii_digit)
+        && number.value.fract() == 0.0
+        && (1500.0..=2099.0).contains(&number.value.into_inner())
 }
 
 #[cfg(test)]
@@ -171,5 +202,72 @@ mod tests {
             "No two adjacent characters are the same.",
             QuantifierNumeralConflict::default(),
         );
+    }
+
+    #[test]
+    fn dont_flag_both_1979_entries_5216() {
+        assert_no_lints(
+            "If you choose both 1979 entries, you get a discount.",
+            QuantifierNumeralConflict::default(),
+        );
+    }
+
+    #[test]
+    fn still_flag_non_year_number_before_a_noun() {
+        assert_lint_count(
+            "There were several 12 hosts down.",
+            QuantifierNumeralConflict::default(),
+            1,
+        );
+    }
+
+    #[test]
+    fn still_flag_year_with_no_following_noun() {
+        assert_lint_count(
+            "There were several 1979.",
+            QuantifierNumeralConflict::default(),
+            1,
+        );
+    }
+
+    #[test]
+    fn dont_flag_both_2003_releases() {
+        assert_no_lints(
+            "He kept both 2003 releases on vinyl.",
+            QuantifierNumeralConflict::default(),
+        );
+    }
+
+    /// A four-digit numeral after a vague quantifier can still be the count, so it must keep
+    /// being flagged. Only "both" fixes the count at two.
+    #[test]
+    fn still_flag_four_digit_count_after_vague_quantifier() {
+        for text in [
+            "We shipped several 1500 units last quarter.",
+            "There were several 2000 attendees.",
+            "Several 1024 blocks were allocated.",
+        ] {
+            assert_lint_count(text, QuantifierNumeralConflict::default(), 1);
+        }
+    }
+
+    #[test]
+    fn still_flag_both_before_a_plain_count() {
+        assert_lint_count(
+            "He took both 12 entries.",
+            QuantifierNumeralConflict::default(),
+            1,
+        );
+    }
+
+    /// A four-digit numeral outside the year range is still a count after "both".
+    #[test]
+    fn still_flag_both_before_a_four_digit_count_outside_the_year_range() {
+        for text in [
+            "She read both 1200 pages.",
+            "Both 2500 samples were discarded.",
+        ] {
+            assert_lint_count(text, QuantifierNumeralConflict::default(), 1);
+        }
     }
 }
